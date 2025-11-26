@@ -8,12 +8,15 @@
  * - Adafruit Flora (ATmega32U4)
  * - Adafruit Electret Microphone Amplifier (ID: 1063)
  * - NeoPixel LED strip
+ * - Capacitive touch pad (conductive fabric/foil)
+ * - High-value resistor (1M-10M) for capacitive sensing
  *
  * Connections:
  * - 3.3V to mic amp+ and Arduino AREF pin <-- important!
  * - GND to mic amp-
  * - Pin D10 (A10) to mic amp output (ADC channel 13 on Flora)
  * - NeoPixel data pin to Flora pin 12
+ * - Capacitive touch: D9 to touch pad, 1M-10M resistor between D6 and D9
  *
  * Based on Adafruit Industries' Piccolo project.
  * Distributed under the BSD license.
@@ -22,26 +25,76 @@
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 #include <arduinoFFT.h>
+#include <CapacitiveSensor.h>
 #include <util/delay.h>
 
+// =============================================================================
 // Configuration
+// =============================================================================
+
 constexpr uint8_t NUM_LEDS = 27;
 constexpr uint8_t LED_COPIES = 1;
 constexpr uint8_t LED_PIN = 12;
+
+// Capacitive touch pins (single button to cycle modes)
+constexpr uint8_t TOUCH_SEND_PIN = 6;   // Send pin
+constexpr uint8_t TOUCH_RECEIVE_PIN = 9; // Receive pin (touch pad connects here)
+
+// Touch sensitivity
+constexpr long TOUCH_THRESHOLD = 50;   // Adjust based on your resistor values
 
 // FFT Configuration
 // SAMPLES should be a power of 2. 64 samples at ~9600Hz (reduced to save RAM)
 constexpr uint16_t SAMPLES = 64;
 constexpr uint16_t HALF_SAMPLES = SAMPLES / 2;
-
 // Flora uses ATmega32U4, pin D10 (A10) maps to ADC channel 13
 constexpr uint8_t ADC_CHANNEL = 13;
-
 constexpr uint8_t MAX_COLS = NUM_LEDS;  // One column per LED
 constexpr uint8_t AVG_COUNT = 3;
 
+// =============================================================================
+// Mode System
+// =============================================================================
+
+// Add new modes here - just add to enum and implement the function
+enum class Mode : uint8_t {
+    FFT_VISUALIZER = 0,
+    RAINBOW,
+    // Add new modes above this line
+    MODE_COUNT  // Keep this last
+};
+
+// Forward declarations for mode functions
+void modeFFTVisualizer();
+void modeRainbow();
+
+// Mode function pointer type
+typedef void (*ModeFunction)();
+
+// Mode registry - add new mode functions here in same order as enum
+const ModeFunction modes[] = {
+    modeFFTVisualizer,
+    modeRainbow,
+};
+
+// Mode names for serial output
+const char* const modeNames[] = {
+    "FFT Visualizer",
+    "Rainbow",
+};
+
+// Current mode
+Mode currentMode = Mode::FFT_VISUALIZER;
+
+// =============================================================================
+// Global Objects
+// =============================================================================
+
 // NeoPixel strip
 Adafruit_NeoPixel strip(NUM_LEDS * LED_COPIES, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+// Capacitive touch sensor (single button)
+CapacitiveSensor touchSensor(TOUCH_SEND_PIN, TOUCH_RECEIVE_PIN);  // D6 send, D9 receive
 
 // FFT buffers (using float to save RAM on AVR)
 float vReal[SAMPLES];
@@ -60,8 +113,18 @@ int minLvlAvg[MAX_COLS];
 int maxLvlAvg[MAX_COLS];
 uint8_t colCount = 0;
 
-// Debug
-uint16_t loopCount = 0;
+// Rainbow mode state
+uint16_t rainbowHue = 0;
+
+// Touch debouncing
+uint32_t lastTouchTime = 0;
+
+// Frame counter for periodic operations
+uint16_t frameCount = 0;
+
+// =============================================================================
+// Lookup Tables (PROGMEM)
+// =============================================================================
 
 /*
  * Noise floor subtraction table - low-level noise subtracted from each FFT bin.
@@ -82,13 +145,9 @@ const uint8_t eq[HALF_SAMPLES] PROGMEM = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
-// Fill all LEDs with a single color
-void colorWipe(uint32_t color) {
-    for (uint16_t i = 0; i < strip.numPixels(); i++) {
-        strip.setPixelColor(i, color);
-    }
-    strip.show();
-}
+// =============================================================================
+// Utility Functions
+// =============================================================================
 
 // Simple delay that works without Timer0
 void simpleDelay(uint16_t ms) {
@@ -97,42 +156,61 @@ void simpleDelay(uint16_t ms) {
     }
 }
 
-// Test pattern to verify LEDs are working
-void testPattern() {
-    Serial.println(F("Running LED test pattern..."));
+// Fill all LEDs with a single color
+void colorWipe(uint32_t color) {
+    for (uint16_t i = 0; i < strip.numPixels(); i++) {
+        strip.setPixelColor(i, color);
+    }
+    strip.show();
+}
 
-    // All red
-    Serial.println(F("Red"));
-    colorWipe(strip.Color(255, 0, 0));
-    simpleDelay(500);
+// Convert HSV to RGB color
+uint32_t hsvToColor(uint16_t hue, uint8_t sat, uint8_t val) {
+    return strip.ColorHSV(hue, sat, val);
+}
 
-    // All green
-    Serial.println(F("Green"));
-    colorWipe(strip.Color(0, 255, 0));
-    simpleDelay(500);
+// =============================================================================
+// Mode Management
+// =============================================================================
 
-    // All blue
-    Serial.println(F("Blue"));
-    colorWipe(strip.Color(0, 0, 255));
-    simpleDelay(500);
+void nextMode() {
+    uint8_t m = static_cast<uint8_t>(currentMode);
+    m = (m + 1) % static_cast<uint8_t>(Mode::MODE_COUNT);
+    currentMode = static_cast<Mode>(m);
 
-    // Chase pattern
-    Serial.println(F("Chase"));
-    for (uint8_t i = 0; i < strip.numPixels(); i++) {
-        strip.setPixelColor(i, strip.Color(255, 255, 255));
-        strip.show();
-        simpleDelay(50);
-        strip.setPixelColor(i, 0);
+    Serial.print(F("Mode: "));
+    Serial.println(modeNames[m]);
+
+    // Clear strip on mode change
+    colorWipe(0);
+}
+
+// =============================================================================
+// Touch Handling
+// =============================================================================
+
+void checkTouch() {
+    // Simple frame-based debouncing (since millis() is broken)
+    static uint8_t debounceCounter = 0;
+    if (debounceCounter > 0) {
+        debounceCounter--;
+        return;
     }
 
-    // All off
-    colorWipe(0);
-    Serial.println(F("Test complete"));
+    long val = touchSensor.capacitiveSensor(30);  // More samples for reliability
+
+    if (val > TOUCH_THRESHOLD) {
+        nextMode();
+        debounceCounter = 10;  // Debounce (called every 20 frames)
+    }
 }
+
+// =============================================================================
+// Mode: FFT Visualizer
+// =============================================================================
 
 void setupADC() {
     // Init ADC free-run mode; f = (16MHz / prescaler) / 13 cycles/conversion
-    // Flora ADC channel 13 corresponds to A9
 
     // Channel selection for channels 8-15 on ATmega32U4
     ADMUX = _BV(REFS0) | (ADC_CHANNEL - 8);  // Right-adjust, use AREF pin
@@ -148,45 +226,15 @@ void setupADC() {
     DIDR2 = 1 << (ADC_CHANNEL - 8);  // Disable digital input on ADC pin
 }
 
-void setup() {
-    // Initialize NeoPixel strip FIRST - before anything else
-    strip.begin();
-
-    // Run LED test pattern immediately
-    testPattern();
-
-    // Initialize Serial for debug output
-    Serial.begin(9600);
-    while (!Serial && millis() < 3000) {
-        // Wait for serial port (USB) - timeout after 3 seconds
-    }
-    Serial.println(F("Audio Visualizer starting..."));
-    Serial.print(F("NUM_LEDS: ")); Serial.println(NUM_LEDS);
-    Serial.print(F("LED_PIN: ")); Serial.println(LED_PIN);
-
-    // Initialize level tracking arrays
-    memset(col, 0, sizeof(col));
-    for (uint8_t i = 0; i < MAX_COLS; i++) {
-        minLvlAvg[i] = 0;
-        maxLvlAvg[i] = 512;
+void modeFFTVisualizer() {
+    // Ensure ADC interrupt is enabled
+    if (!(ADCSRA & _BV(ADIE)) && !samplingComplete) {
+        ADCSRA |= _BV(ADIE);
     }
 
-    // Configure ADC for free-running audio sampling
-    Serial.println(F("Configuring ADC..."));
-    setupADC();
-
-    // Disable Timer0 for more consistent ADC timing
-    // Note: This breaks delay() and millis() after this point
-    TIMSK0 = 0;
-
-    sei();  // Enable interrupts
-    Serial.println(F("Setup complete, starting main loop"));
-}
-
-void loop() {
-    // Wait for audio sampling to complete
+    // Wait for audio sampling to complete (blocking for best audio response)
     while (!samplingComplete) {
-        // Busy wait
+        // Busy wait - don't do anything else during sampling
     }
 
     // Copy captured samples to FFT input buffer
@@ -231,7 +279,6 @@ void loop() {
         }
 
         // Maintain minimum range to prevent jumpy display at low volumes
-        // This also allows the graph to go to zero when no sound is playing
         if ((maxLvl - minLvl) < 8) maxLvl = minLvl + 8;
 
         // Update rolling averages (dampen min/max levels)
@@ -248,45 +295,124 @@ void loop() {
         else if (level > 255) c = 255;
         else c = (uint8_t)level;
 
-        // Scale down for LED brightness (original used >>2)
         finalValue[x] = c >> 2;
     }
 
-    // Update NeoPixel LEDs
-    // Each LED gets brightness from one frequency bin
+    // Update LEDs
     for (uint8_t x = 0; x < NUM_LEDS; x++) {
         uint8_t val = finalValue[x];
         for (uint8_t i = 0; i < LED_COPIES; i++) {
-            strip.setPixelColor(
-                x + i * NUM_LEDS,
-                strip.Color(val, val >> 1, 0)  // Orange-ish color based on intensity
-            );
+            strip.setPixelColor(x + i * NUM_LEDS,
+                strip.Color(val, val >> 1, 0));
         }
     }
     strip.show();
 
-    // Debug output every 50 frames
-    if (++loopCount >= 50) {
-        loopCount = 0;
-        Serial.print(F("LED0: R="));
-        Serial.print(finalValue[0]);
-        Serial.print(F(" G="));
-        Serial.print(finalValue[1]);
-        Serial.print(F(" | FFT[10-14]: "));
-        for (uint8_t i = 10; i < 15; i++) {
-            Serial.print((int)vReal[i]);
-            Serial.print(F(" "));
-        }
-        Serial.println();
-    }
-
-    // Advance frame counter
     if (++colCount >= AVG_COUNT) colCount = 0;
 }
 
+// =============================================================================
+// Mode: Rainbow
+// =============================================================================
+
+void modeRainbow() {
+    // Disable ADC interrupt in non-FFT modes to save power
+    ADCSRA &= ~_BV(ADIE);
+
+    // Update rainbow - each LED has a different hue offset
+    uint16_t hueStep = 65536L / strip.numPixels();
+    for (uint16_t i = 0; i < strip.numPixels(); i++) {
+        uint16_t pixelHue = rainbowHue + (i * hueStep);
+        strip.setPixelColor(i, hsvToColor(pixelHue, 255, 150));
+    }
+    strip.show();
+
+    // Advance hue for next frame
+    rainbowHue += 256;
+
+    // Slow down the animation
+    simpleDelay(20);
+}
+
+// =============================================================================
+// Test Pattern
+// =============================================================================
+
+void testPattern() {
+    Serial.println(F("LED test..."));
+
+    colorWipe(strip.Color(255, 0, 0));
+    simpleDelay(300);
+
+    colorWipe(strip.Color(0, 255, 0));
+    simpleDelay(300);
+
+    colorWipe(strip.Color(0, 0, 255));
+    simpleDelay(300);
+
+    colorWipe(0);
+    Serial.println(F("Test complete"));
+}
+
+// =============================================================================
+// Setup & Loop
+// =============================================================================
+
+void setup() {
+    // Initialize NeoPixel strip
+    strip.begin();
+    testPattern();
+
+    // Initialize Serial
+    Serial.begin(9600);
+    while (!Serial && millis() < 3000);
+
+    Serial.println(F("Audio Visualizer v2.0"));
+    Serial.print(F("Modes: "));
+    Serial.println(static_cast<uint8_t>(Mode::MODE_COUNT));
+
+    // Initialize capacitive touch
+    touchSensor.set_CS_AutocaL_Millis(0xFFFFFFFF);  // Disable auto-calibration
+    touchSensor.set_CS_Timeout_Millis(10);  // Timeout after 10ms to prevent slowdown
+
+    // Initialize FFT level tracking
+    memset(col, 0, sizeof(col));
+    for (uint8_t i = 0; i < MAX_COLS; i++) {
+        minLvlAvg[i] = 0;
+        maxLvlAvg[i] = 512;
+    }
+
+    // Configure ADC for free-running audio sampling
+    setupADC();
+
+    // Disable Timer0 for more consistent ADC timing
+    // Note: This breaks delay() and millis() after this point
+    TIMSK0 = 0;
+
+    sei();  // Enable interrupts
+
+    Serial.print(F("Mode: "));
+    Serial.println(modeNames[static_cast<uint8_t>(currentMode)]);
+}
+
+void loop() {
+    // Execute current mode
+    modes[static_cast<uint8_t>(currentMode)]();
+
+    // Check for mode changes via touch
+    if (++frameCount >= 5) {
+        frameCount = 0;
+        checkTouch();
+    }
+}
+
+// =============================================================================
+// ADC Interrupt
+// =============================================================================
+
 // Audio-sampling interrupt service routine
 ISR(ADC_vect) {
-    constexpr int16_t NOISE_THRESHOLD = 16;  // Increased from 4 to reduce sensitivity
+    constexpr int16_t NOISE_THRESHOLD = 16;  // Noise gate threshold
     int16_t sample = ADC;  // Read 10-bit ADC value (0-1023)
 
     // Apply noise gate and center around zero for FFT
