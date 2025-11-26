@@ -60,6 +60,7 @@ constexpr uint8_t AVG_COUNT = 3;
 enum class Mode : uint8_t {
     FFT_VISUALIZER = 0,
     RAINBOW,
+    VU_METER,
     // Add new modes above this line
     MODE_COUNT  // Keep this last
 };
@@ -67,6 +68,7 @@ enum class Mode : uint8_t {
 // Forward declarations for mode functions
 void modeFFTVisualizer();
 void modeRainbow();
+void modeVUMeter();
 
 // Mode function pointer type
 typedef void (*ModeFunction)();
@@ -75,16 +77,18 @@ typedef void (*ModeFunction)();
 const ModeFunction modes[] = {
     modeFFTVisualizer,
     modeRainbow,
+    modeVUMeter,
 };
 
 // Mode names for serial output
 const char* const modeNames[] = {
     "FFT Visualizer",
     "Rainbow",
+    "VU Meter",
 };
 
 // Current mode
-Mode currentMode = Mode::FFT_VISUALIZER;
+Mode currentMode = Mode::VU_METER;
 
 // =============================================================================
 // Global Objects
@@ -115,6 +119,10 @@ uint8_t colCount = 0;
 
 // Rainbow mode state
 uint16_t rainbowHue = 0;
+
+// VU Meter mode state
+uint16_t vuPeak = 0;        // Current peak level
+uint16_t vuPeakDecay = 0;   // Decaying peak for smoothing
 
 // Touch debouncing
 uint32_t lastTouchTime = 0;
@@ -332,6 +340,75 @@ void modeRainbow() {
 
     // Slow down the animation
     simpleDelay(20);
+}
+
+// =============================================================================
+// Mode: VU Meter
+// =============================================================================
+
+void modeVUMeter() {
+    // Ensure ADC interrupt is enabled
+    if (!(ADCSRA & _BV(ADIE)) && !samplingComplete) {
+        ADCSRA |= _BV(ADIE);
+    }
+
+    // Wait for audio sampling to complete
+    while (!samplingComplete) {
+        // Busy wait
+    }
+
+    // Find peak amplitude from samples
+    uint16_t peak = 0;
+    for (uint16_t i = 0; i < SAMPLES; i++) {
+        int16_t sample = capture[i];
+        uint16_t absSample = (sample < 0) ? -sample : sample;
+        if (absSample > peak) peak = absSample;
+    }
+
+    // Reset sampling
+    samplePos = 0;
+    samplingComplete = false;
+    ADCSRA |= _BV(ADIE);
+
+    // Apply some smoothing - fast attack, slow decay
+    if (peak > vuPeakDecay) {
+        vuPeakDecay = peak;  // Fast attack
+    } else {
+        vuPeakDecay = (vuPeakDecay * 7) >> 3;  // Slow decay
+    }
+
+    // Map peak to number of LEDs (0-512 range maps to 0-NUM_LEDS)
+    // Using vuPeakDecay for smoother display
+    uint8_t numLit = map(vuPeakDecay, 0, 400, 0, NUM_LEDS);
+    if (numLit > NUM_LEDS) numLit = NUM_LEDS;
+
+    // Clear all LEDs first
+    for (uint8_t i = 0; i < NUM_LEDS; i++) {
+        strip.setPixelColor(i, 0);
+    }
+
+    // Light LEDs from end (bottom of tie) towards start (top)
+    // Color changes based on level: blue -> purple -> red
+    for (uint8_t i = 0; i < numLit; i++) {
+        uint8_t ledIndex = NUM_LEDS - 1 - i;  // Start from end
+
+        // Calculate color based on position in the bar
+        // Bottom LEDs (low level) = blue, top LEDs (high level) = red
+        // Use numLit so colors always span full range regardless of bar height
+        uint8_t position = (numLit > 1) ? (i * 255) / (numLit - 1) : 0;
+
+        // Blue (43690) -> Purple -> Red (0)
+        // Map position 0-255 to hue 43690-0
+        uint16_t hue = 43690 - ((uint32_t)position * 43690 / 255);
+
+        // Brightness based on how close to the peak
+        uint8_t brightness = 180;
+        if (i == numLit - 1) brightness = 255;  // Peak LED brighter
+
+        strip.setPixelColor(ledIndex, hsvToColor(hue, 255, brightness));
+    }
+
+    strip.show();
 }
 
 // =============================================================================
